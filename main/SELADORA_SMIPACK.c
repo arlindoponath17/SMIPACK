@@ -65,7 +65,6 @@ static void salvar_parametros_nvs(void)
         nvs_set_i32(nvs_handle, "tempo_expuls", (int32_t)(tempo_expulsao * 1000));
         nvs_set_i32(nvs_handle, "atraso_abert", (int32_t)(atraso_abertura * 1000));
         nvs_set_i32(nvs_handle, "tempo_refrig", (int32_t)(tempo_refrigeracao * 1000));
-        nvs_set_u32(nvs_handle, "unidades", unidades_produzidas);
         
         nvs_commit(nvs_handle);
         nvs_close(nvs_handle);
@@ -100,10 +99,6 @@ static void carregar_parametros_nvs(void)
         
         if (nvs_get_i32(nvs_handle, "tempo_refrig", &temp_val) == ESP_OK) {
             tempo_refrigeracao = temp_val / 1000.0;
-        }
-        
-        if (nvs_get_u32(nvs_handle, "unidades", &unidades_produzidas) == ESP_OK) {
-            ESP_LOGI(TAG, "Unidades produzidas carregadas: %lu", unidades_produzidas);
         }
         
         nvs_close(nvs_handle);
@@ -460,7 +455,6 @@ static esp_err_t events_handler(httpd_req_t *req)
 static esp_err_t reset_handler(httpd_req_t *req)
 {
     unidades_produzidas = 0;
-    salvar_parametros_nvs();
     ESP_LOGI(TAG, "Contador de produção zerado");
     
     httpd_resp_set_status(req, "303 See Other");
