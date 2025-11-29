@@ -10,6 +10,7 @@
 #include "nvs_flash.h"
 #include "esp_log.h"
 #include "esp_http_server.h"
+#include "esp_timer.h"
 
 #define WIFI_SSID "SELADORA_SMIPACK"
 #define WIFI_PASS "12345678"
@@ -22,6 +23,7 @@ static float tempo_prensa = 4.5;      // Tempo de prensa em segundos
 static float tempo_expulsao = 7.0;    // Tempo de expulsão em segundos
 static float atraso_abertura = 0.2;   // Atraso de abertura em segundos
 static float tempo_refrigeracao = 3.0; // Tempo de refrigeração em segundos
+static bool refrigeracao_habilitada = true; // Habilitar/desabilitar refrigeração
 static uint32_t unidades_produzidas = 0;  // Contador de produção
 
 // Estado das saídas
@@ -34,23 +36,300 @@ static volatile int do6_state = 0;
 static volatile int do7_state = 0;
 static volatile int do8_state = 0;
 
-#define IN1 13
-#define IN2 14
-#define IN3 27
-#define IN4 26
+// Flags de interrupção para as entradas
+static volatile bool in1_triggered = false;
+static volatile bool in2_triggered = false;
+static volatile bool in3_triggered = false;
+static volatile bool in4_triggered = false;
+
+// Timers com interrupção
+static esp_timer_handle_t timer1_handle = NULL;
+static esp_timer_handle_t timer2_handle = NULL;
+static esp_timer_handle_t timer3_handle = NULL;
+static volatile bool timer1_triggered = false;
+static volatile bool timer2_triggered = false;
+static volatile bool timer3_triggered = false;
+static uint64_t timer1_period_us = 1000000; // 1 segundo padrão (em microssegundos)
+static uint64_t timer2_period_us = 2000000; // 2 segundos padrão (em microssegundos)
+static uint64_t timer3_period_us = 3000000; // 3 segundos padrão (em microssegundos)
+
+#define IN1_botao_start 13  //botao start
+#define IN2_chave_nivel_baixo 14
+#define IN3_chave_nivel_alto 27
+#define IN4_chave_aux 26
 #define IN5 36
 #define IN6 39
 #define IN7 34
 #define IN8 35
 
-#define DO1 21
-#define DO2 19
-#define DO3 18
-#define DO4 5
+#define DO1_motor_braco 21
+#define DO2_motor_esteira 19
+#define DO3_bomba_refri 18
+#define DO4_aquecedor 5
 #define DO5 32
 #define DO6 33
 #define DO7 25
 #define DO8 23
+
+// Handlers de interrupção (ISR)
+static void IRAM_ATTR in1_isr_handler(void* arg)
+{
+    in1_triggered = true;
+}
+
+static void IRAM_ATTR in2_isr_handler(void* arg)
+{
+    in2_triggered = true;
+}
+
+static void IRAM_ATTR in3_isr_handler(void* arg)
+{
+    in3_triggered = true;
+}
+
+static void IRAM_ATTR in4_isr_handler(void* arg)
+{
+    in4_triggered = true;
+}
+
+// Handlers de interrupção dos timers
+static void timer1_callback(void* arg)
+{
+    timer1_triggered = true;
+}
+
+static void timer2_callback(void* arg)
+{
+    timer2_triggered = true;
+}
+
+static void timer3_callback(void* arg)
+{
+    timer3_triggered = true;
+}
+
+// Funções para controle dos timers
+void start_timer1(float period_seconds)
+{
+    if (timer1_handle != NULL) {
+        esp_timer_stop(timer1_handle);
+        timer1_period_us = (uint64_t)(period_seconds * 1000000);
+        esp_timer_start_once(timer1_handle, timer1_period_us);  // Disparo único
+        ESP_LOGI(TAG, "Timer 1 iniciado: %.2f s (one-shot)", period_seconds);
+    }
+}
+
+void stop_timer1(void)
+{
+    if (timer1_handle != NULL) {
+        esp_timer_stop(timer1_handle);
+        ESP_LOGI(TAG, "Timer 1 parado");
+    }
+}
+
+void start_timer2(float period_seconds)
+{
+    if (timer2_handle != NULL) {
+        esp_timer_stop(timer2_handle);
+        timer2_period_us = (uint64_t)(period_seconds * 1000000);
+        esp_timer_start_once(timer2_handle, timer2_period_us);  // Disparo único
+        ESP_LOGI(TAG, "Timer 2 iniciado: %.2f s (one-shot)", period_seconds);
+    }
+}
+
+void stop_timer2(void)
+{
+    if (timer2_handle != NULL) {
+        esp_timer_stop(timer2_handle);
+        ESP_LOGI(TAG, "Timer 2 parado");
+    }
+}
+
+void start_timer3(float period_seconds)
+{
+    if (timer3_handle != NULL) {
+        esp_timer_stop(timer3_handle);
+        timer3_period_us = (uint64_t)(period_seconds * 1000000);
+        esp_timer_start_once(timer3_handle, timer3_period_us);  // Disparo único
+        ESP_LOGI(TAG, "Timer 3 iniciado: %.2f s (one-shot)", period_seconds);
+    }
+}
+
+void stop_timer3(void)
+{
+    if (timer3_handle != NULL) {
+        esp_timer_stop(timer3_handle);
+        ESP_LOGI(TAG, "Timer 3 parado");
+    }
+}
+
+enum  estado_maquina {
+    PARADO,
+    ABAIXANDO,
+    SELANDO,
+    ESPERA_ATRASO,
+    EXPULSANDO,
+    ESPERA_BRACO_LEVANTAR,
+    REFRIGERANDO
+};
+
+static enum estado_maquina estado = PARADO;
+
+// Função para obter nome do estado como string
+const char* get_estado_nome(void)
+{
+    switch (estado) {
+        case PARADO: return "PARADO";
+        case ABAIXANDO: return "ABAIXANDO";
+        case SELANDO: return "SELANDO";
+        case ESPERA_ATRASO: return "ESPERA_ATRASO";
+        case EXPULSANDO: return "EXPULSANDO";
+        case ESPERA_BRACO_LEVANTAR: return "ESPERA_BRACO_LEVANTAR";
+        case REFRIGERANDO: return "REFRIGERANDO";
+        default: return "DESCONHECIDO";
+    }
+}
+
+
+
+
+
+
+
+
+
+
+
+
+void stateMachine()
+{
+
+
+    switch (estado) {
+        case PARADO:
+            gpio_set_level(DO1_motor_braco, 0);
+            gpio_set_level(DO2_motor_esteira, 0);
+            gpio_set_level(DO3_bomba_refri, 0);
+            gpio_set_level(DO4_aquecedor, 0);
+
+            if (gpio_get_level(IN1_botao_start) == 0) {
+                
+                estado = ABAIXANDO;
+                ESP_LOGI(TAG, "ESTADO ----> ABAIXANDO");
+            }
+            break;
+
+        case ABAIXANDO:
+            if(gpio_get_level(IN2_chave_nivel_baixo) == 1){
+                
+                gpio_set_level(DO1_motor_braco, 1);
+                
+            }
+            else{
+                gpio_set_level(DO1_motor_braco, 0);
+                
+                estado = SELANDO;
+                start_timer1(tempo_prensa);
+                ESP_LOGI(TAG, "ESTADO ----> SELANDO");
+            }
+
+            break;
+        case SELANDO:
+            //LIGA RESISTENCIA
+            gpio_set_level(DO4_aquecedor, 1);
+            // COMECA A CONTAR O TEMPO DE AQUECIMENTO/PRENSA
+            if(timer1_triggered){
+                timer1_triggered = false;
+                gpio_set_level(DO4_aquecedor, 0);
+                estado = ESPERA_ATRASO;
+                start_timer2(atraso_abertura);
+                ESP_LOGI(TAG, "ESTADO ----> ESPERA_ATRASO");
+            }
+            
+            //AGUARDA O TEMPO DE PRENSA
+
+
+        
+            break;
+            case ESPERA_ATRASO:
+                if(timer2_triggered){
+                    timer2_triggered = false;
+                    // 2 - MOTOR ESTEIRA IRA FUNCIONAR
+                    gpio_set_level(DO2_motor_esteira, 1);
+                    estado = EXPULSANDO;
+                    start_timer3(tempo_expulsao);
+                    ESP_LOGI(TAG, "ESTADO ----> EXPULSANDO");
+                }
+                //1 - MOTOR DO BRACO IRA LEVANTAR
+                gpio_set_level(DO1_motor_braco, 1);
+                
+
+                if(refrigeracao_habilitada){
+                    //LIGA BOMBA DE REFRIGERACAO
+                    gpio_set_level(DO3_bomba_refri, 1);
+                    //start_timer3(tempo_refrigeracao);
+                }
+            break;
+
+
+        case EXPULSANDO:
+            // Monitorar sensor de nível alto
+            if (in3_triggered) {
+                in3_triggered = false;
+                gpio_set_level(DO1_motor_braco, 0);  // Desliga o braço
+                //ESP_LOGI(TAG, "Sensor de nível alto acionado - braço desligado");
+            }
+           
+            if(timer3_triggered){
+                timer3_triggered = false;
+                gpio_set_level(DO2_motor_esteira, 0);
+                unidades_produzidas++;
+                estado = ESPERA_BRACO_LEVANTAR;
+                ESP_LOGI(TAG, "ESTADO ----> ESPERA_BRACO_LEVANTAR");
+            }
+          
+            break;
+
+        case ESPERA_BRACO_LEVANTAR:
+            // Aguarda o braço levantar completamente
+            if (gpio_get_level(IN3_chave_nivel_alto) == 0 || gpio_get_level(DO1_motor_braco) == 0  ) {
+                gpio_set_level(DO1_motor_braco, 0);  // Desliga o braço
+                estado = PARADO;
+                ESP_LOGI(TAG, "ESTADO ----> PARADO");
+            }
+            break;
+        
+
+        default:
+            estado = PARADO;
+            break;
+    }
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 // Funções para salvar/carregar parâmetros da NVS
 static void salvar_parametros_nvs(void)
@@ -65,6 +344,7 @@ static void salvar_parametros_nvs(void)
         nvs_set_i32(nvs_handle, "tempo_expuls", (int32_t)(tempo_expulsao * 1000));
         nvs_set_i32(nvs_handle, "atraso_abert", (int32_t)(atraso_abertura * 1000));
         nvs_set_i32(nvs_handle, "tempo_refrig", (int32_t)(tempo_refrigeracao * 1000));
+        nvs_set_i32(nvs_handle, "refrig_habil", refrigeracao_habilitada ? 1 : 0);
         
         nvs_commit(nvs_handle);
         nvs_close(nvs_handle);
@@ -99,6 +379,10 @@ static void carregar_parametros_nvs(void)
         
         if (nvs_get_i32(nvs_handle, "tempo_refrig", &temp_val) == ESP_OK) {
             tempo_refrigeracao = temp_val / 1000.0;
+        }
+        
+        if (nvs_get_i32(nvs_handle, "refrig_habil", &temp_val) == ESP_OK) {
+            refrigeracao_habilitada = (temp_val != 0);
         }
         
         nvs_close(nvs_handle);
@@ -200,6 +484,10 @@ static const char* html_dashboard =
 "<div class='counter-value' id='unidades'>0</div>"
 "<div class='counter-unit'>unidades</div>"
 "</div>"
+"<div style='text-align: center; margin: 20px 0; padding: 15px; background: #f8f9fa; border-radius: 10px;'>"
+"<div style='font-size: 14px; color: #666; margin-bottom: 5px;'>Estado da Máquina</div>"
+"<div id='estado' style='font-size: 20px; font-weight: bold; color: #667eea;'>PARADO</div>"
+"</div>"
 "<a href='/parametros' class='btn'>⚙️ Configurar Parâmetros</a>"
 "<a href='/monitorar' class='btn'>📊 Monitorar Entradas</a>"
 "<a href='/reset' class='btn btn-secondary' onclick='return confirm(\"Deseja realmente zerar o contador?\")'>🔄 Zerar Contador</a>"
@@ -210,6 +498,9 @@ static const char* html_dashboard =
 "  var data = JSON.parse(evt.data);"
 "  if (data.unidades !== undefined) {"
 "    document.getElementById('unidades').textContent = data.unidades;"
+"  }"
+"  if (data.estado !== undefined) {"
+"    document.getElementById('estado').textContent = data.estado;"
 "  }"
 "};"
 "evtSource.onerror = function() {"
@@ -341,11 +632,6 @@ static const char* html_page =
 "<a href='/' class='btn-back' style='padding: 10px; border-radius: 8px; color: white;'>← Voltar ao Dashboard</a>"
 "<form action='/set' method='get'>"
 "<div class='param'>"
-"<div class='param-name'>T1</div>"
-"<div class='param-value'>%d</div>"
-"<input type='number' name='t1' placeholder='Novo valor para T1'>"
-"</div>"
-"<div class='param'>"
 "<div class='param-name'>Tempo de Prensa (segundos)</div>"
 "<div class='param-value'>%.2f</div>"
 "<input type='number' name='prensa' step='0.1' placeholder='Novo tempo de prensa'>"
@@ -361,9 +647,12 @@ static const char* html_page =
 "<input type='number' name='atraso' step='0.01' placeholder='Novo atraso de abertura'>"
 "</div>"
 "<div class='param'>"
-"<div class='param-name'>Tempo de Refrigeração (segundos)</div>"
-"<div class='param-value'>%.2f</div>"
-"<input type='number' name='refrigeracao' step='0.1' placeholder='Novo tempo de refrigeração'>"
+"<div class='param-name'>Refrigeração Habilitada</div>"
+"<div class='param-value'>%s</div>"
+"<select name='refrig_hab' style='width: 100%%; padding: 10px; font-size: 16px; margin: 5px 0; border: 2px solid #ddd; border-radius: 5px;'>"
+"<option value='1' %s>Sim</option>"
+"<option value='0' %s>Não</option>"
+"</select>"
 "</div>"
 "<button type='submit'>💾 Salvar Parâmetros</button>"
 "</form>"
@@ -390,7 +679,10 @@ static esp_err_t parametros_handler(httpd_req_t *req)
         return ESP_FAIL;
     }
     
-    snprintf(response, 4096, html_page, T1, tempo_prensa, tempo_expulsao, atraso_abertura, tempo_refrigeracao);
+    snprintf(response, 4096, html_page, tempo_prensa, tempo_expulsao, atraso_abertura,
+             refrigeracao_habilitada ? "Sim" : "Não",
+             refrigeracao_habilitada ? "selected" : "",
+             !refrigeracao_habilitada ? "selected" : "");
     httpd_resp_send(req, response, HTTPD_RESP_USE_STRLEN);
     free(response);
     
@@ -420,18 +712,19 @@ static esp_err_t events_handler(httpd_req_t *req)
     
     // Enviar dados continuamente
     while (1) {
-        // Criar JSON com estado das I/O e contador de produção
+        // Criar JSON com estado das I/O, contador de produção e estado da máquina
         snprintf(json, sizeof(json),
             "{\"in1\":%d,\"in2\":%d,\"in3\":%d,\"in4\":%d,"
             "\"in5\":%d,\"in6\":%d,\"in7\":%d,\"in8\":%d,"
             "\"do1\":%d,\"do2\":%d,\"do3\":%d,\"do4\":%d,"
             "\"do5\":%d,\"do6\":%d,\"do7\":%d,\"do8\":%d,"
-            "\"unidades\":%lu}",
-            gpio_get_level(IN1), gpio_get_level(IN2), gpio_get_level(IN3), gpio_get_level(IN4),
+            "\"unidades\":%lu,\"estado\":\"%s\"}",
+            gpio_get_level(IN1_botao_start), gpio_get_level(IN2_chave_nivel_baixo), gpio_get_level(IN3_chave_nivel_alto), gpio_get_level(IN4_chave_aux),
             gpio_get_level(IN5), gpio_get_level(IN6), gpio_get_level(IN7), gpio_get_level(IN8),
             do1_state, do2_state, do3_state, do4_state,
             do5_state, do6_state, do7_state, do8_state,
-            unidades_produzidas
+            unidades_produzidas,
+            get_estado_nome()
         );
         
         // Formatar como SSE
@@ -509,8 +802,17 @@ static esp_err_t set_handler(httpd_req_t *req)
             ESP_LOGI(TAG, "Tempo de refrigeração atualizado para: %.2f", tempo_refrigeracao);
         }
         
+        // Atualizar Refrigeração Habilitada
+        if (httpd_query_key_value(buf, "refrig_hab", param, sizeof(param)) == ESP_OK) {
+            refrigeracao_habilitada = (atoi(param) != 0);
+            ESP_LOGI(TAG, "Refrigeração habilitada: %s", refrigeracao_habilitada ? "Sim" : "Não");
+        }
+        
         // Salvar parâmetros na NVS
         salvar_parametros_nvs();
+        
+        // NOTA: Se algum timer estiver rodando com esses valores, 
+        // será necessário reiniciá-lo manualmente chamando start_timerX(novo_valor)
     }
 
     // Redirecionar para página de parâmetros
@@ -607,17 +909,17 @@ void app_main(void)
     start_webserver();
 
     // Configurar entradas
-    gpio_reset_pin(IN1);
-    gpio_reset_pin(IN2);
-    gpio_reset_pin(IN3);
-    gpio_reset_pin(IN4);
+    gpio_reset_pin(IN1_botao_start);
+    gpio_reset_pin(IN2_chave_nivel_baixo);
+    gpio_reset_pin(IN3_chave_nivel_alto);
+    gpio_reset_pin(IN4_chave_aux);
     gpio_reset_pin(IN7);
     gpio_reset_pin(IN8);
     
-    gpio_set_direction(IN1, GPIO_MODE_INPUT);
-    gpio_set_direction(IN2, GPIO_MODE_INPUT);
-    gpio_set_direction(IN3, GPIO_MODE_INPUT);
-    gpio_set_direction(IN4, GPIO_MODE_INPUT);
+    gpio_set_direction(IN1_botao_start, GPIO_MODE_INPUT);
+    gpio_set_direction(IN2_chave_nivel_baixo, GPIO_MODE_INPUT);
+    gpio_set_direction(IN3_chave_nivel_alto, GPIO_MODE_INPUT);
+    gpio_set_direction(IN4_chave_aux, GPIO_MODE_INPUT);
     gpio_set_direction(IN7, GPIO_MODE_INPUT);
     gpio_set_direction(IN8, GPIO_MODE_INPUT);
     
@@ -626,27 +928,66 @@ void app_main(void)
     gpio_set_direction(IN6, GPIO_MODE_INPUT);
 
     // Configurar saídas
-    gpio_reset_pin(DO1);
-    gpio_reset_pin(DO2);
-    gpio_reset_pin(DO3);
-    gpio_reset_pin(DO4);
+    gpio_reset_pin(DO1_motor_braco);
+    gpio_reset_pin(DO2_motor_esteira);
+    gpio_reset_pin(DO3_bomba_refri);
+    gpio_reset_pin(DO4_aquecedor);
     gpio_reset_pin(DO5);
     gpio_reset_pin(DO6);
     gpio_reset_pin(DO7);
     gpio_reset_pin(DO8);
     
-    gpio_set_direction(DO1, GPIO_MODE_OUTPUT);
-    gpio_set_direction(DO2, GPIO_MODE_OUTPUT);
-    gpio_set_direction(DO3, GPIO_MODE_OUTPUT);
-    gpio_set_direction(DO4, GPIO_MODE_OUTPUT);
+    gpio_set_direction(DO1_motor_braco, GPIO_MODE_OUTPUT);
+    gpio_set_direction(DO2_motor_esteira, GPIO_MODE_OUTPUT);
+    gpio_set_direction(DO3_bomba_refri, GPIO_MODE_OUTPUT);
+    gpio_set_direction(DO4_aquecedor, GPIO_MODE_OUTPUT);
     gpio_set_direction(DO5, GPIO_MODE_OUTPUT);
     gpio_set_direction(DO6, GPIO_MODE_OUTPUT);
     gpio_set_direction(DO7, GPIO_MODE_OUTPUT);
     gpio_set_direction(DO8, GPIO_MODE_OUTPUT);
 
+    // Configurar interrupções para IN1 a IN4
+    gpio_set_intr_type(IN1_botao_start, GPIO_INTR_NEGEDGE); // Interrupção na borda de descida
+    gpio_set_intr_type(IN2_chave_nivel_baixo, GPIO_INTR_NEGEDGE);
+    gpio_set_intr_type(IN3_chave_nivel_alto, GPIO_INTR_NEGEDGE);
+    gpio_set_intr_type(IN4_chave_aux, GPIO_INTR_NEGEDGE);
+
+    // Instalar serviço de ISR
+    gpio_install_isr_service(0);
+
+    // Anexar handlers de interrupção
+    gpio_isr_handler_add(IN1_botao_start, in1_isr_handler, NULL);
+    gpio_isr_handler_add(IN2_chave_nivel_baixo, in2_isr_handler, NULL);
+    gpio_isr_handler_add(IN3_chave_nivel_alto, in3_isr_handler, NULL);
+    gpio_isr_handler_add(IN4_chave_aux, in4_isr_handler, NULL);
+
+    // Configurar Timer 1
+    esp_timer_create_args_t timer1_args = {
+        .callback = &timer1_callback,
+        .name = "timer1"
+    };
+    esp_timer_create(&timer1_args, &timer1_handle);
+
+    // Configurar Timer 2
+    esp_timer_create_args_t timer2_args = {
+        .callback = &timer2_callback,
+        .name = "timer2"
+    };
+    esp_timer_create(&timer2_args, &timer2_handle);
+
+    // Configurar Timer 3
+    esp_timer_create_args_t timer3_args = {
+        .callback = &timer3_callback,
+        .name = "timer3"
+    };
+    esp_timer_create(&timer3_args, &timer3_handle);
+
+    ESP_LOGI(TAG, "Timers criados (parados). Use start_timer1/2/3() para iniciar");
+
     while(1) {
+        stateMachine();
         // Se IN1 = true então DO1 = 1
-        do1_state = gpio_get_level(IN1);
+        /*do1_state = gpio_get_level(IN1);
         do2_state = gpio_get_level(IN2);
         do3_state = gpio_get_level(IN3);
         do4_state = gpio_get_level(IN4);
@@ -662,7 +1003,7 @@ void app_main(void)
         gpio_set_level(DO5, do5_state);
         gpio_set_level(DO6, do6_state);
         gpio_set_level(DO7, do7_state);
-        gpio_set_level(DO8, do8_state);
+        gpio_set_level(DO8, do8_state);*/
 
         vTaskDelay(pdMS_TO_TICKS(10)); // Delay de 10ms
     }
